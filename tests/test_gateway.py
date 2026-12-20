@@ -164,6 +164,20 @@ class Basics(GatewayBase):
         self.assertIn("event: content_block_delta", body)
         self.assertIn("message_stop", body)
 
+    async def test_conversations_route_requires_model_and_responses_support(self):
+        r = await self.client.post("/v1/conversations", json={})
+        self.assertEqual(r.status, 400)
+        self.assertIn("model", (await r.json())["error"]["message"])
+        r = await self.client.post("/v1/conversations", json={"model": "glm"})
+        self.assertEqual(r.status, 400)
+        self.assertEqual(self.starts("glm"), 0)
+        payload = {"model": "smallA", "metadata": {"topic": "video"}, "items": []}
+        r = await self.client.post("/v1/conversations", json=payload)
+        self.assertEqual(r.status, 200)
+        recorded = self.stubs["smallA"].requests[-1]
+        self.assertEqual(recorded["path"], "/v1/conversations")
+        self.assertEqual(recorded["body"], payload)
+
     async def test_responses_route(self):
         r = await self.client.post("/v1/responses", json={"model": "smallA", "input": "hi"})
         self.assertEqual(r.status, 200)

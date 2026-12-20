@@ -75,6 +75,47 @@ mode (`--enable-sleep-mode`, `/sleep?level=1` and `/wake_up` with `VLLM_SERVER_D
 does any engine with such endpoints. If the card is not below `gpu.free_threshold_mib` after the sleep,
 the model is stopped instead.
 
+If a service manager can restart a parked server, configure a read-only status endpoint
+that distinguishes a resident process from a model actually on the GPU. For example,
+
+```json
+"sleep": {
+  "frees_card": true,
+  "status_url": "http://127.0.0.1:9300/v1/status",
+  "awake_if": {"model": "{name}", "loaded": true, "loading": false, "asleep": false}
+}
+```
+
+During idle checks and before a wake, Cardshare checks the top-level JSON fields in
+`awake_if`. Each field must match in both value and type on an HTTP 200 response.
+If the server is already awake, Cardshare stops the background workload on its
+cards and records the model as running without sending another wake. A different
+model's allocation takes precedence. Choose a status URL that never loads a model.
+Some servers still report `loaded: true` while asleep.
+
+A single-card sleeper may opt into relocation with `sleep.migratable: true`.
+When its old card is occupied, Cardshare first chooses an unoccupied card from
+its configured `gpus` and wakes it with `POST /wake {"gpu": <physical index>}`.
+The backend must explicitly advertise support for this API. The neighboring workload is left running. Explicit card
+requests restrict this choice; models without the option keep their existing
+wake behavior. The target is reserved in state before waking, under the normal
+arbiter lock. Migration requires status metadata `sleep_migratable: true`,
+`asleep: true`, and the original physical `gpu_ids` list; a successful wake must confirm
+the target `gpu`. HTTP 409/422 preserves the parked process and restores the
+target background workload. Other failed wakes use failed-start cleanup.
+
+`sleep.on_switch: true` lets opted-in small models park one another when
+they need the same card and no free allowed card is available.
+
+### Job queues
+
+For a service such as ComfyUI, set `busy_url` to its read-only `/prompt` endpoint
+and `busy_field` to `"exec_info.queue_remaining"`. The dotted field counts running
+and pending jobs. With this option, only an HTTP 200 response with an integer
+zero or boolean false allows idle shutdown or automatic eviction. A missing
+field or unreachable endpoint keeps the service reserved. Without `busy_field`,
+the existing busy and slot checks apply.
+
 ### Hold
 
 `cardshare hold on [--card N]` creates a hold file: while it exists, released cards stay empty (no
@@ -269,6 +310,9 @@ cardshare sleep NAME · cardshare touch NAME
 cardshare models [--all] [--json]                (alias: presets) · cardshare show NAME
 cardshare gateway [--host ADDR] [--port N]       (also: cardshare-gateway)
 ```
+
+Commands that take a model name also accept its configured aliases. They share
+one unit and one activity lease under the canonical model name.
 
 Exit codes: 0 ok, 1 error, 2 usage/config, 75 no room (busy), 76 budget used up.
 

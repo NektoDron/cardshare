@@ -138,6 +138,10 @@ def main(argv=None):
     out = sys.stderr if as_json else sys.stdout
     arb = Arbiter(cfg, say=lambda msg: print(msg, file=out, flush=True))
     card = getattr(args, "card", None)
+    if getattr(args, "name", None):
+        target = cfg.resolve(args.name)
+        if target:
+            args.name = target[0]  # aliases share the canonical unit, state and activity lease
     try:
         if args.cmd == "status":
             data = arb.status()

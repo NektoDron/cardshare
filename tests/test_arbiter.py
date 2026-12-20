@@ -376,6 +376,46 @@ class SharedBackground(Base):
 class Sleep(Base):
     models = dict(default_models(), sleepy=model(9300, "big", [0], sleep=True, idle_minutes=1))
 
+    def test_opted_in_models_park_on_switch_and_wake_without_restart(self):
+        names = ("smallA", "smallB")
+        for name in names:
+            m = self.cfg.models[name]
+            m.gpus = ["0"]
+            m.sleep = dict(self.cfg.models["sleepy"].sleep, on_switch=True,
+                           sleep_url=m.api_url + "/sleep", wake_url=m.api_url + "/wake")
+        self.arb.up("smallA")
+        self.host.advance(60)
+        with self.assertRaises(NoRoom):
+            self.arb.up("smallB", no_switch=True)
+        self.assertEqual(self.arb.up("smallB")["evicted"], [])
+        self.assertTrue(self.state()["models"]["smallA"]["asleep"])
+        self.host.advance(60)
+        self.lease("smallB", 1)
+        with self.assertRaises(NoRoom):
+            self.arb.up("smallA")
+        self.lease("smallB", 0)
+        self.assertTrue(self.arb.up("smallA")["woke"])
+        self.assertTrue(self.state()["models"]["smallB"]["asleep"])
+        self.assertEqual(self.slots()["0"], "smallA")
+        self.assertNotIn(("start", "bg0.service"), self.host.calls)
+        for name in names:
+            unit = "cardshare-%s.service" % name
+            self.assertEqual(self.host.calls.count(("start", unit)), 1)
+            self.assertNotIn(("stop", unit), self.host.calls)
+
+    def test_host_budget_can_evict_instead_of_parking(self):
+        self.cfg.host_mem_limit_gib = 15
+        for name in ("smallA", "smallB"):
+            m = self.cfg.models[name]
+            m.gpus = ["0"]
+            m.host_mem_gib = 10
+            m.sleep = dict(self.cfg.models["sleepy"].sleep, on_switch=True,
+                           sleep_url=m.api_url + "/sleep", wake_url=m.api_url + "/wake")
+        self.arb.up("smallA")
+        self.host.advance(60)
+        self.assertEqual(self.arb.up("smallB")["evicted"], ["smallA"])
+        self.assertNotIn("smallA", self.state()["models"])
+
     def test_freed_sleeper_inserted_after_awake_model_is_not_gpu_owner(self):
         self.cfg.models["smallA"].gpus = ["0"]
         self.arb.up("sleepy")

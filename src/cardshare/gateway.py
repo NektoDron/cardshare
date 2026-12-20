@@ -40,6 +40,8 @@ ROUTES = {
     "/v1/completions": "openai",
     "/v1/embeddings": "openai",
     "/v1/responses": "responses",
+    # Gateway extension: model selects the backend for conversation creation.
+    "/v1/conversations": "responses",
     "/v1/messages": "anthropic",
     "/v1/messages/count_tokens": "anthropic",
 }

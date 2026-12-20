@@ -338,6 +338,15 @@ class Arbiter:
         if not url or rec.get("asleep"):
             return False
         status, body = self.host.http("GET", url, timeout=3)
+        if m.busy_field:
+            # Only an explicit zero/false permits eviction of a queue-based service.
+            if status != 200:
+                return True
+            for key in m.busy_field.split("."):
+                if not isinstance(body, dict) or key not in body:
+                    return True
+                body = body[key]
+            return type(body) not in (int, bool) or body != 0
         if status != 200:
             return False
         if isinstance(body, list):              # llama.cpp /slots
@@ -396,6 +405,15 @@ class Arbiter:
         best, blockers = None, set()
         for i, cand in enumerate(cands):
             victims = {occ[c] for c in cand if c in occ} | port_conflicts
+            parked = set()
+            if m.klass == "small" and m.sleep and m.sleep["on_switch"] and not preempt:
+                for n in victims - port_conflicts:
+                    prior = model_of(n)
+                    if (prior and prior.klass == "small" and prior.sleep
+                            and prior.sleep["on_switch"] and prior.sleep["frees_card"]
+                            and not others[n].get("asleep") and not others[n].get("starting")):
+                        parked.add(n)
+                victims -= parked
             blocked = False
             if m.klass == "big" and self.cfg.max_big > 0:
                 rest = [b for b in bigs if b not in victims]
@@ -418,24 +436,43 @@ class Arbiter:
                 if total > limit:
                     blockers.update(n for n in keep if n not in victims and not evictable(n))
                     blocked = True
-            stuck = [v for v in victims if not evictable(v)]
+            parked -= victims
+            stuck = [v for v in victims | parked if not evictable(v)]
             if stuck:
                 blockers.update(stuck)
                 blocked = True
-            if victims and no_switch:
-                blockers.update(victims)
+            if (victims or parked) and no_switch:
+                blockers.update(victims | parked)
                 blocked = True
             if blocked:
                 continue
-            awake = [v for v in victims if not others[v].get("asleep")]
-            key = (len(awake), len(victims), max([last[v] for v in victims] or [0]), i)
+            switches = victims | parked
+            awake = [v for v in switches if not others[v].get("asleep")]
+            key = (len(awake), len(victims), len(parked), max([last[v] for v in switches] or [0]), i)
             if best is None or key < best[0]:
-                best = (key, cand, victims)
+                best = (key, cand, victims, parked)
         if best is None:
             where = ", ".join("%s (card %s)" % (b, ",".join(others[b]["cards"])) for b in sorted(blockers))
             raise NoRoom("no room for %s: %s %s" % (
                 name, "would have to replace" if no_switch else "busy:", where or "nothing fits"), blockers)
-        return best[1], lru(best[2])
+        return best[1], lru(best[2]), lru(best[3])
+
+    def _handoff(self, st, cards, victims, parked):
+        evicted = []
+        for name in parked:
+            if self._sleep(st, name, self._model(name), st["models"][name], exclude=cards) is False:
+                self.sync_background(st, cards)
+                self.save_state(st)
+                raise NoRoom("%s became busy during sleep handoff" % name, [name])
+            if name not in st["models"]:
+                evicted.append(name)
+            self.save_state(st)
+        for name in victims:
+            self.say("evicting %s from card %s" % (name, ",".join(st["models"][name]["cards"])))
+            self.release(st, name, exclude=cards)
+            self.save_state(st)
+            evicted.append(name)
+        return evicted
 
     # ── operations ───────────────────────────────────────────────────────
     def _model(self, name):
@@ -513,7 +550,7 @@ class Arbiter:
                     self.release(st, name, verbose=False)
                     self.save_state(st)
                 elif rec.get("asleep"):
-                    return self._wake(st, name, m, rec, force)
+                    return self._wake(st, name, m, rec, force, preempt, no_switch, card)
                 elif card is not None and card not in rec["cards"]:
                     self.say("%s is on card %s — moving it to card %s" % (name, ",".join(rec["cards"]), card))
                     self.release(st, name)
@@ -524,16 +561,13 @@ class Arbiter:
                     self.say("%s is already up on card %s" % (name, ",".join(rec["cards"])))
                     return self._result(name, m, rec, already=True)
 
-            cards, victims = self.plan(st, name, m, card, preempt, no_switch)
+            cards, victims, parked = self.plan(st, name, m, card, preempt, no_switch)
             if self.running(m, cards):
                 # a process left over outside the state (e.g. the arbiter was killed mid-way)
                 self.say("%s is running outside the state — stopping it first" % name)
                 self.stop(m, cards)
             self._check_budget(st, cards, force)
-            for v in victims:
-                self.say("evicting %s from card %s" % (v, ",".join(st["models"][v]["cards"])))
-                self.release(st, v, exclude=cards)
-                self.save_state(st)
+            evicted = self._handoff(st, cards, victims, parked)
 
             for c in cards:
                 if not self.bg_stop(c, st):
@@ -562,15 +596,73 @@ class Arbiter:
             self.prune_downtime(st)
             self.save_state(st)
             self.say("%s ready on card %s (%s)" % (name, ",".join(cards), self.urls(m, cards)["api_url"]))
-            return self._result(name, m, rec, already=False, evicted=victims)
+            return self._result(name, m, rec, already=False, evicted=evicted)
 
-    def _wake(self, st, name, m, rec, force):
+    def _reports_awake(self, m, cards):
+        """A supervisor may restart a sleeping unit without updating our state.
+
+        A health check alone cannot tell whether an engine is parked in RAM.
+        Ask a read-only endpoint for explicit, typed evidence before adopting it.
+        """
+        if not m.sleep or not m.sleep.get("status_url"):
+            return False
+        url = expand(m.sleep["status_url"], m.name, cards)
+        code, data = self.host.http("GET", url, timeout=3)
+        if code != 200 or not isinstance(data, dict):
+            return False
+        expected = expand(m.sleep["awake_if"], m.name, cards)
+        return all(type(data.get(k)) is type(v) and data[k] == v for k, v in expected.items())
+
+    def _adopt_awake(self, st, name, rec):
+        self.say("%s is already awake on card %s; correcting stale sleep state" %
+                 (name, ",".join(rec["cards"])))
+        rec.update(asleep=False, starting=False, last_used=self.host.now())
+        rec.pop("slept_at", None)
+        self.save_state(st)
+
+    def _wake(self, st, name, m, rec, force, preempt=False, no_switch=False, card=None):
         cards = rec["cards"]
+        original_cards = list(cards)
+        original_rec = dict(rec)
+        if m.sleep.get("migratable") and m.sleep["frees_card"] and len(cards) == 1:
+            occ = self.occupied(st)
+            allowed = m.cards_for(self.cards())
+            candidates = ([card] if card is not None else allowed)
+            if card is not None and card not in allowed:
+                raise ArbiterError("card %s is not permitted for %s" % (card, name))
+            if card is not None or any(c in occ and occ[c] != name for c in cards):
+                target = next((c for c in candidates if c not in occ or occ[c] == name), None)
+                if target is not None:
+                    cards = [target]
+                elif card is not None and card not in cards:
+                    raise ArbiterError("requested card %s is occupied" % card)
+        migrating = cards != original_cards
+        if migrating:
+            status_url = m.sleep.get("status_url", m.api_url.rstrip("/") + "/v1/status")
+            endpoints = (status_url, m.sleep["sleep_url"], m.sleep["wake_url"])
+            if (self._unit(m, cards) != self._unit(m, original_cards)
+                    or self.urls(m, cards) != self.urls(m, original_cards)
+                    or any(expand(url, m.name, cards) != expand(url, m.name, original_cards) for url in endpoints)):
+                raise ArbiterError("%s migration needs a fixed service unit and endpoints" % name)
+            code, info = self.host.http("GET", expand(status_url, m.name, original_cards), timeout=3)
+            if (code != 200 or not isinstance(info, dict)
+                    or info.get("sleep_migratable") is not True
+                    or info.get("gpu_ids") != [int(original_cards[0])]
+                    or info.get("asleep") is not True):
+                if (card is not None or code != 200 or not isinstance(info, dict)
+                        or info.get("asleep") is not True):
+                    raise NoRoom("%s backend did not confirm migratable sleep" % name,
+                                 [occ[c] for c in original_cards if c in occ and occ[c] != name])
+                # Models still running a non-migratable backend can keep waking on their old card.
+                cards, migrating = original_cards, False
         if m.sleep["frees_card"]:
             self._check_budget(st, cards, force)
             occ = self.occupied(st)
             clash = sorted({occ[c] for c in cards if c in occ and occ[c] != name})
-            if clash:
+            if clash and m.sleep["on_switch"] and len(cards) == 1:
+                _, victims, parked = self.plan(st, name, m, cards[0], preempt, no_switch)
+                self._handoff(st, cards, victims, parked)
+            elif clash:
                 raise ArbiterError("%s cannot wake: card taken by %s" % (name, ", ".join(clash)))
             for c in cards:
                 if not self.bg_stop(c, st):
@@ -578,17 +670,37 @@ class Arbiter:
                     self.save_state(st)
                     raise ArbiterError("background on card %s did not stop" % c)
             self.save_state(st)
+            # The model itself may be using the VRAM we would wait to free.
+            if not migrating and self._reports_awake(m, cards):
+                self._adopt_awake(st, name, rec)
+                return self._result(name, m, rec, already=True, adopted=True)
             if not self.wait_free(cards):
+                # The replacement process may have finished loading during the wait.
+                if not migrating and self._reports_awake(m, cards):
+                    self._adopt_awake(st, name, rec)
+                    return self._result(name, m, rec, already=True, adopted=True)
                 self.sync_background(st, cards)
                 self.save_state(st)
                 raise ArbiterError("VRAM on card %s did not free up" % ",".join(cards))
         self.say("waking %s on card %s..." % (name, ",".join(cards)))
+        rec["cards"] = cards
         rec["asleep"] = False
         rec["starting"] = True
         self.save_state(st)
-        status, _ = self.host.http("POST", m.sleep["wake_url"], timeout=m.sleep["timeout_sec"], body={})
+        status, response = self.host.http("POST", m.sleep["wake_url"], timeout=m.sleep["timeout_sec"],
+                                   body={"gpu": int(cards[0])} if migrating else {})
+        if migrating and status in (409, 422):
+            rec.clear()
+            rec.update(original_rec)
+            self.sync_background(st, cards)
+            self.save_state(st)
+            raise ArbiterError("%s migration refused (HTTP %s); left asleep" % (name, status))
         if status != 200:
             self._fail(st, name, m, cards, "did not wake (HTTP %s)" % status)
+        if migrating and (not isinstance(response, dict)
+                          or type(response.get("gpu")) is not int
+                          or response["gpu"] != int(cards[0])):
+            self._fail(st, name, m, cards, "wake did not confirm target GPU")
         self._wait_ready(st, name, m, cards)
         now = self.host.now()
         rec.update(starting=False, last_used=now)
@@ -596,7 +708,7 @@ class Arbiter:
         self.save_state(st)
         return self._result(name, m, rec, already=False, woke=True)
 
-    def _sleep(self, st, name, m, rec):
+    def _sleep(self, st, name, m, rec, exclude=()):
         self.say("%s idle — putting it to sleep" % name)
         status, _ = self.host.http("POST", m.sleep["sleep_url"], timeout=m.sleep["timeout_sec"], body={})
         if status == 409:
@@ -604,14 +716,14 @@ class Arbiter:
             return False
         if status != 200:
             self.say("%s did not go to sleep (HTTP %s) — stopping it" % (name, status))
-            return self.release(st, name)
+            return self.release(st, name, exclude=exclude)
         rec["asleep"] = True
         rec["slept_at"] = self.host.now()
         if m.sleep["frees_card"]:
             if not self.wait_free(rec["cards"]):
                 self.say("%s asleep but its card is not free — stopping it" % name)
-                return self.release(st, name)
-            self.sync_background(st, rec["cards"])
+                return self.release(st, name, exclude=exclude)
+            self.sync_background(st, rec["cards"], exclude=exclude)
 
     def down(self, name=None, card=None):
         with self.locked():
@@ -695,6 +807,17 @@ class Arbiter:
                         rec.update(starting=False, asleep=False, last_used=now)
                     continue
                 if rec.get("asleep"):
+                    # Check before the ordinary idle branch, including indefinite sleepers.
+                    # Never take a card back from another live model.
+                    cards = rec["cards"]
+                    if (m.sleep and m.sleep["frees_card"] and m.sleep.get("status_url")
+                            and not set(cards).intersection(self.occupied(st))
+                            and self._reports_awake(m, cards)):
+                        if all(self.bg_stop(c, st) for c in cards):
+                            self._adopt_awake(st, name, rec)
+                        else:
+                            self.say("cannot adopt %s: background did not stop; retrying next gc" % name)
+                        continue
                     rel = m.sleep["release_minutes"] if m.sleep else 0
                     if rel and now - rec.get("slept_at", now) >= rel * 60:
                         self.say("%s asleep for %s — stopping it" % (name, hhmm(now - rec["slept_at"])))

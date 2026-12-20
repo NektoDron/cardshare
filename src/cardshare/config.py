@@ -167,6 +167,10 @@ class Model:
         if not self.api_url:
             self.api_url = re.sub(r"/health/?$", "", self.health_url)
         self.busy_url = raw.get("busy_url")
+        self.busy_field = raw.get("busy_field")
+        if self.busy_field is not None and (not self.busy_url or not isinstance(self.busy_field, str)
+                                            or not all(k.strip() for k in self.busy_field.split("."))):
+            raise ConfigError("models.%s.busy_field needs a dotted JSON field and busy_url" % name)
         self.ports = sorted({int(p) for p in raw.get("ports", [])}
                             | {p for p in (_port_of(self.health_url), _port_of(self.api_url)) if p})
         self.idle_minutes = float(g("idle_minutes", 3))
@@ -202,8 +206,19 @@ class Model:
                 "wake_url": sl.get("wake_url", base + "/wake"),
                 "timeout_sec": float(sl.get("timeout_sec", 120)),
                 "frees_card": bool(sl.get("frees_card", True)),
+                "on_switch": bool(sl.get("on_switch", False)),
+                "migratable": bool(sl.get("migratable", False)),
                 "release_minutes": float(sl.get("release_minutes", 0)),
             }
+            if "status_url" in sl or "awake_if" in sl:
+                url, expected = sl.get("status_url"), sl.get("awake_if")
+                if (not isinstance(url, str) or not url.startswith(("http://", "https://"))
+                        or not isinstance(expected, dict) or not expected
+                        or any(not isinstance(k, str) or not k or type(v) not in (str, bool, int)
+                               for k, v in expected.items())):
+                    raise ConfigError("models.%s.sleep: specify status_url and a non-empty awake_if "
+                                      "object of string, boolean or integer fields" % name)
+                self.sleep.update(status_url=url, awake_if=expected)
 
     def cards_for(self, all_cards):
         return list(all_cards) if self.gpus == "all" else list(self.gpus)

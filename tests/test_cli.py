@@ -87,6 +87,17 @@ class CLI(unittest.TestCase):
         self.assertEqual(json.loads(out)["blockers"], ["big1"])
         self.assertIn("busy", err)
 
+    def test_cli_alias_shares_one_model_and_lease(self):
+        self.assertEqual(self.cs("show", "tiny")[0], 0)
+        rc, out, err = self.cs("up", "tiny", "--no-switch", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["model"], "small")
+        self.assertTrue(json.loads(self.cs("up", "small", "--json")[1])["already"])
+        self.assertEqual(self.cs("touch", "tiny")[0], 0)
+        self.assertEqual(set(json.loads(self.cs("status", "--json")[1])["models"]), {"small"})
+        self.assertEqual(self.cs("down", "tiny")[0], 0)
+        self.assertTrue(os.path.exists(self.f("bg1")))
+
     def test_unknown_model(self):
         rc, _, err = self.cs("up", "nope")
         self.assertEqual(rc, 1)
