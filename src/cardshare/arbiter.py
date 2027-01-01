@@ -112,7 +112,7 @@ class Arbiter:
                                   "last_used": raw.get("idle_since") or since, "asleep": False}
         legacy_dt = raw.get("downtime") or []
         if isinstance(legacy_dt, list) and legacy_dt:
-            card = (st["models"][name]["cards"][0] if m else
+            card = (st["models"][name]["cards"][0] if m and st["models"][name]["cards"] else
                     next(iter(self.cfg.background), None) or (self.cards() or ["0"])[0])
             st["downtime"][card] = [list(iv) for iv in legacy_dt]
         return st
@@ -170,7 +170,7 @@ class Arbiter:
 
     def wait_free(self, cards, verbose=True):
         """Wait until every card in `cards` uses less than the threshold.  No GPU query: trust the stop."""
-        if not self.cfg.gpu_query:
+        if not cards or not self.cfg.gpu_query:
             return True
         deadline = self.host.now() + self.cfg.vram_wait_sec
         while True:
@@ -364,7 +364,11 @@ class Arbiter:
         bad = [c for c in allowed if c not in cards]
         if bad:
             raise ArbiterError("%s wants card %s, which is not in the config" % (name, ",".join(bad)))
-        if m.gpus == "all":
+        if m.gpus == []:
+            if card is not None:
+                raise ArbiterError("%s is CPU-only; --card is not supported" % name)
+            cands = [[]]
+        elif m.gpus == "all":
             cands = [allowed]
             if card is not None and card not in allowed:
                 raise ArbiterError("no card %s" % card)
@@ -401,10 +405,14 @@ class Arbiter:
             return sorted(names, key=lambda n: (not others[n].get("asleep"), last[n]))
 
         port_conflicts = {n for n in others if model_of(n) and set(model_of(n).ports) & set(m.ports)}
-        bigs = [n for n in others if model_of(n) and model_of(n).klass == "big"]
+        bigs = [n for n in others if model_of(n) and model_of(n).gpus != []
+                and model_of(n).klass == "big"]
         best, blockers = None, set()
         for i, cand in enumerate(cands):
             victims = {occ[c] for c in cand if c in occ} | port_conflicts
+            if m.gpus == [] and any(others[n]["cards"] for n in victims):
+                blockers.update(n for n in victims if others[n]["cards"])
+                continue
             parked = set()
             if m.klass == "small" and m.sleep and m.sleep["on_switch"] and not preempt:
                 for n in victims - port_conflicts:
@@ -415,7 +423,7 @@ class Arbiter:
                         parked.add(n)
                 victims -= parked
             blocked = False
-            if m.klass == "big" and self.cfg.max_big > 0:
+            if m.gpus != [] and m.klass == "big" and self.cfg.max_big > 0:
                 rest = [b for b in bigs if b not in victims]
                 excess = len(rest) - (self.cfg.max_big - 1)
                 if excess > 0:
@@ -428,7 +436,8 @@ class Arbiter:
             if limit and not blocked:
                 keep = [n for n in others if n not in victims]
                 total = m.host_mem_gib + sum(model_of(n).host_mem_gib for n in keep if model_of(n))
-                for n in lru([n for n in keep if evictable(n)]):
+                for n in lru([n for n in keep if evictable(n)
+                              and (m.gpus != [] or not others[n]["cards"])]):
                     if total <= limit:
                         break
                     victims.add(n)
@@ -541,6 +550,8 @@ class Arbiter:
     def up(self, name, card=None, force=False, preempt=False, no_switch=False):
         m = self._model(name)
         card = None if card in (None, "auto") else str(card)
+        if m.gpus == [] and card is not None:
+            raise ArbiterError("%s is CPU-only; --card is not supported" % name)
         with self.locked():
             st = self.load_state()
             rec = st["models"].get(name)

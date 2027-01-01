@@ -39,6 +39,12 @@ declares the cards it may use, in order of preference (`"gpus": [1, 0]`), or `"a
 spans every card. A model's class is `big` or `small`; at most `policy.max_big` big models (default 1)
 run at once, whatever the cards.
 
+Set `"gpus": "cpu"` for a CPU backend. It uses the same gateway and idle timeout, takes
+no card, and runs alongside GPU models and background workloads. Cardshare clears
+`CUDA_VISIBLE_DEVICES` for commands it launches. Configure pre-existing systemd units
+for CPU execution in the unit itself. A CPU request that would have to evict a GPU
+model to free a port or host memory waits or fails according to the request policy.
+
 `up <model>` picks the cards:
 
 1. a free allowed card, in the model's order of preference;

@@ -139,17 +139,21 @@ class Model:
         if self.klass not in ("big", "small"):
             raise ConfigError("models.%s.class: 'big' or 'small'" % name)
         gpus = raw.get("gpus", defaults.get("gpus", "all"))
-        if gpus in ("all", "both"):
+        if gpus == "cpu":
+            self.gpus = []
+        elif gpus in ("all", "both"):
             self.gpus = "all"
         elif isinstance(gpus, (list, tuple)) and gpus:
             self.gpus = [str(x) for x in gpus]
         elif isinstance(gpus, (int, str)) and str(gpus).isdigit():
             self.gpus = [str(gpus)]
         else:
-            raise ConfigError("models.%s.gpus: a list of cards in order of preference, or \"all\"" % name)
+            raise ConfigError("models.%s.gpus: a list of cards in order of preference, \"all\" or \"cpu\"" % name)
         self.unit = raw.get("unit")
         self.exec = _cmd(raw.get("exec"), "models.%s.exec" % name)
         self.env = {str(k): str(v) for k, v in (raw.get("env") or {}).items()}
+        if self.gpus == []:
+            self.env["CUDA_VISIBLE_DEVICES"] = ""
         self.user = raw.get("user")
         self.properties = [str(x) for x in raw.get("properties", [])]
         self.start = _cmd(raw.get("start"), "models.%s.start" % name)

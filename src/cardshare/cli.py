@@ -94,8 +94,8 @@ def _models(arb, show_all, as_json):
     width = shutil.get_terminal_size((120, 24)).columns
     wn = max([len(r["name"]) for r in rows] + [4])
     for r in rows:
-        gp = "all" if r["gpus"] == "all" else ",".join(r["gpus"])
-        head = "%s %-*s %-5s cards %-4s idle %-4g " % ("*" if r["up_on"] else " ", wn, r["name"], r["class"],
+        gp = "cpu" if r["gpus"] == [] else "all" if r["gpus"] == "all" else ",".join(r["gpus"])
+        head = "%s %-*s %-5s cards %-4s idle %-4g " % ("*" if r["up_on"] is not None else " ", wn, r["name"], r["class"],
                                                        gp, r["idle_minutes"])
         desc = " ".join(r["desc"].split())
         room = width - len(head)
